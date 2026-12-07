@@ -81,8 +81,10 @@ class Scr01PowerMonitorTests(unittest.TestCase):
             self.assertNotIn("error", data)
             self.assertEqual(len(commands), 3)
             self.assertIn("preferred_network_mode 11,11", commands[1])
+            self.assertIn("getprop ro.serialno", commands[1])
             # su -c の内側が単一引用符で括られていること（外側シェルで $(cat ...) を展開させない）
             self.assertIn("su -c '", commands[2])
+            self.assertIn("getprop ro.serialno", commands[2])
             lines = log_file.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), 1)
             loaded = json.loads(lines[0])

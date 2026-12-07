@@ -60,8 +60,11 @@ enforce_setting() {
 
 # 1. 電源・バッテリー安全対策:
 # store_mode や normal_mode_bypass を有効にすると給電ケーブル抜去時の UVLO 再起動/電源断リスクがあるため必ず 0 に戻す
-enforce_sysfs_zero "/sys/class/power_supply/battery/normal_mode_bypass" || exit 1
-enforce_sysfs_zero "/sys/class/power_supply/battery/store_mode" || exit 1
+# 片方が失敗してももう一方の解除は必ず試行し、両方確認できた場合のみ後続処理へ進む
+safety_ok=1
+enforce_sysfs_zero "/sys/class/power_supply/battery/normal_mode_bypass" || safety_ok=0
+enforce_sysfs_zero "/sys/class/power_supply/battery/store_mode" || safety_ok=0
+[ "$safety_ok" -eq 1 ] || exit 1
 enforce_setting system protect_battery 1 || true
 enforce_setting system adaptive_fast_charging 0 || true
 

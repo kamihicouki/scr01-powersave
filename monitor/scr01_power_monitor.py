@@ -145,11 +145,18 @@ def collect_and_heal(
     data = parse_probe_output(out)
     heal_errors: list[str] = []
 
-    if expected_serial.strip() and data.get("serial") != expected_serial.strip():
+    expected_clean = expected_serial.strip()
+    if expected_clean and data.get("serial") != expected_clean:
         heal_errors.append(
-            f"serial_mismatch:expected={expected_serial.strip()},actual={data.get('serial', '')}"
+            f"serial_mismatch:expected={expected_clean},actual={data.get('serial', '')}"
         )
     elif "error" not in data:
+        serial_guard = (
+            f'[ "$(getprop ro.serialno 2>/dev/null)" = {shlex.quote(expected_clean)} ] '
+            '|| { echo "ERR:serial_mismatch"; exit 1; }; '
+            if expected_clean
+            else ""
+        )
         # 監視対象 sysfs 値（store_mode / normal_mode_bypass）が読めない場合は正常と見なさない
         missing_safety = [
             key for key in ("store_mode", "normal_mode_bypass") if data.get(key, "") == ""
@@ -172,6 +179,7 @@ def collect_and_heal(
                     adb_bin,
                     target,
                     (
+                        f"{serial_guard}"
                         f"settings put global preferred_network_mode1 {expected_net_mode} && "
                         f"settings put global preferred_network_mode {want_net_all} && "
                         "settings put global sem_mhs_network_auto_high_performance 0 && "
@@ -204,7 +212,11 @@ def collect_and_heal(
                     "echo STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null) && "
                     "echo NORMAL_MODE_BYPASS=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)"
                 )
-                heal_out = shell_runner(adb_bin, target, f"su -c {shlex.quote(inner_cmd)}")
+                heal_out = shell_runner(
+                    adb_bin,
+                    target,
+                    f"{serial_guard}su -c {shlex.quote(inner_cmd)}",
+                )
                 if _verify_heal(heal_out, {"store_mode": "0", "normal_mode_bypass": "0"}):
                     data["healed_store_mode"] = True
                 else:
