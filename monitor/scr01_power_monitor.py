@@ -19,6 +19,8 @@ from typing import Any
 JST = timezone(timedelta(hours=9))
 
 DEVICE_PROBE_SCRIPT = r'''
+echo "SERIAL=$(getprop ro.serialno 2>/dev/null)"
+echo "MODEL=$(getprop ro.product.model 2>/dev/null)"
 echo "LEVEL=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
 echo "STATUS=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
 echo "CURR_NOW=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)"
@@ -26,8 +28,12 @@ echo "CURR_AVG=$(cat /sys/class/power_supply/battery/current_avg 2>/dev/null)"
 echo "UA_NOW=$(cat /sys/class/power_supply/battery/batt_current_ua_now 2>/dev/null)"
 echo "CHG_TEMP=$(cat /sys/class/power_supply/battery/chg_temp 2>/dev/null)"
 echo "CHG_SRC=$(cat /sys/class/power_supply/battery/batt_charging_source 2>/dev/null)"
-echo "STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null)"
-echo "NORMAL_MODE_BYPASS=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)"
+SM=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null)
+if [ -z "$SM" ]; then SM=$(su -c 'cat /sys/class/power_supply/battery/store_mode 2>/dev/null' 2>/dev/null); fi
+echo "STORE_MODE=$SM"
+NMB=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)
+if [ -z "$NMB" ]; then NMB=$(su -c 'cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null' 2>/dev/null); fi
+echo "NORMAL_MODE_BYPASS=$NMB"
 echo "VOLT=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
 echo "TEMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)"
 echo "CHG_CNT=$(cat /sys/class/power_supply/battery/charge_counter 2>/dev/null)"
@@ -47,6 +53,8 @@ echo "SWLAN_RX_DROP=$(cat /sys/class/net/swlan0/statistics/rx_dropped 2>/dev/nul
 echo "SWLAN_TX_DROP=$(cat /sys/class/net/swlan0/statistics/tx_dropped 2>/dev/null)"
 echo "SWLAN_TX_ERR=$(cat /sys/class/net/swlan0/statistics/tx_errors 2>/dev/null)"
 echo "NET_MODE=$(settings get global preferred_network_mode1 2>/dev/null)"
+echo "NET_MODE_ALL=$(settings get global preferred_network_mode 2>/dev/null)"
+echo "MHS_AUTO_HP=$(settings get global sem_mhs_network_auto_high_performance 2>/dev/null)"
 echo "PROTECT=$(settings get system protect_battery 2>/dev/null)"
 echo "AP_CLIENTS=$(dumpsys wifi | grep -m1 'mConnectedClients.size():' | awk -F: '{print $2}' | tr -d ' ')"
 echo "AP_INFO=$(dumpsys wifi | grep -m1 'mCurrentSoftApInfo' | head -c 120)"
@@ -126,6 +134,7 @@ def collect_and_heal(
     log_path: Path,
     ping_target: str = "1.1.1.1",
     expected_net_mode: str = "11",
+    expected_serial: str = "",
     dry_run_heal: bool = False,
     shell_runner: Any = adb_shell,
 ) -> dict[str, Any]:
@@ -136,51 +145,75 @@ def collect_and_heal(
     data = parse_probe_output(out)
     heal_errors: list[str] = []
 
-    # 自己修復 1: 4G LTE 固定の維持
-    net_mode = data.get("net_mode")
-    if net_mode and net_mode != expected_net_mode:
-        if dry_run_heal:
-            data["would_heal_net_mode"] = True
-        else:
-            heal_out = shell_runner(
-                adb_bin,
-                target,
-                (
-                    f"settings put global preferred_network_mode1 {expected_net_mode} && "
-                    f"settings put global preferred_network_mode {expected_net_mode},{expected_net_mode} && "
-                    "settings put global sem_mhs_network_auto_high_performance 0 && "
-                    "echo NET_MODE=$(settings get global preferred_network_mode1 2>/dev/null)"
-                ),
-            )
-            if _verify_heal(heal_out, {"net_mode": expected_net_mode}):
-                data["healed_net_mode"] = True
-            else:
-                data["healed_net_mode"] = False
-                heal_errors.append(f"net_mode_heal_failed:{heal_out or 'empty'}")
+    if expected_serial.strip() and data.get("serial") != expected_serial.strip():
+        heal_errors.append(
+            f"serial_mismatch:expected={expected_serial.strip()},actual={data.get('serial', '')}"
+        )
+    elif "error" not in data:
+        # 監視対象 sysfs 値（store_mode / normal_mode_bypass）が読めない場合は正常と見なさない
+        missing_safety = [
+            key for key in ("store_mode", "normal_mode_bypass") if data.get(key, "") == ""
+        ]
+        if missing_safety:
+            heal_errors.append(f"safety_read_failed:{','.join(missing_safety)}")
 
-    # 自己修復 2: UVLO を誘発する store_mode / normal_mode_bypass の両方を監視・解除
-    if data.get("store_mode") == "1" or data.get("normal_mode_bypass") == "1":
-        if dry_run_heal:
-            data["would_heal_store_mode"] = True
-        else:
-            heal_out = shell_runner(
-                adb_bin,
-                target,
-                'su -c "echo 0 > /sys/class/power_supply/battery/store_mode && '
-                'echo 0 > /sys/class/power_supply/battery/normal_mode_bypass && '
-                'echo STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null) && '
-                'echo NORMAL_MODE_BYPASS=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)"',
-            )
-            if _verify_heal(heal_out, {"store_mode": "0", "normal_mode_bypass": "0"}):
-                data["healed_store_mode"] = True
+        # 自己修復 1: 4G LTE 固定と付随設定（3項目すべてを検証・修復）
+        want_net_all = f"{expected_net_mode},{expected_net_mode}"
+        net_drift = (
+            (data.get("net_mode") not in (None, "", expected_net_mode))
+            or (data.get("net_mode_all") not in (None, "", want_net_all))
+            or (data.get("mhs_auto_hp") not in (None, "", "0"))
+        )
+        if net_drift:
+            if dry_run_heal:
+                data["would_heal_net_mode"] = True
             else:
-                data["healed_store_mode"] = False
-                heal_errors.append(f"store_mode_heal_failed:{heal_out or 'empty'}")
+                heal_out = shell_runner(
+                    adb_bin,
+                    target,
+                    (
+                        f"settings put global preferred_network_mode1 {expected_net_mode} && "
+                        f"settings put global preferred_network_mode {want_net_all} && "
+                        "settings put global sem_mhs_network_auto_high_performance 0 && "
+                        "echo NET_MODE=$(settings get global preferred_network_mode1 2>/dev/null) && "
+                        "echo NET_MODE_ALL=$(settings get global preferred_network_mode 2>/dev/null) && "
+                        "echo MHS_AUTO_HP=$(settings get global sem_mhs_network_auto_high_performance 2>/dev/null)"
+                    ),
+                )
+                if _verify_heal(
+                    heal_out,
+                    {
+                        "net_mode": expected_net_mode,
+                        "net_mode_all": want_net_all,
+                        "mhs_auto_hp": "0",
+                    },
+                ):
+                    data["healed_net_mode"] = True
+                else:
+                    data["healed_net_mode"] = False
+                    heal_errors.append(f"net_mode_heal_failed:{heal_out or 'empty'}")
+
+        # 自己修復 2: UVLO を誘発する store_mode / normal_mode_bypass の両方を監視・解除
+        if data.get("store_mode") == "1" or data.get("normal_mode_bypass") == "1":
+            if dry_run_heal:
+                data["would_heal_store_mode"] = True
+            else:
+                inner_cmd = (
+                    "echo 0 > /sys/class/power_supply/battery/store_mode && "
+                    "echo 0 > /sys/class/power_supply/battery/normal_mode_bypass && "
+                    "echo STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null) && "
+                    "echo NORMAL_MODE_BYPASS=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)"
+                )
+                heal_out = shell_runner(adb_bin, target, f"su -c {shlex.quote(inner_cmd)}")
+                if _verify_heal(heal_out, {"store_mode": "0", "normal_mode_bypass": "0"}):
+                    data["healed_store_mode"] = True
+                else:
+                    data["healed_store_mode"] = False
+                    heal_errors.append(f"store_mode_heal_failed:{heal_out or 'empty'}")
 
     if heal_errors:
         existing = str(data.get("error") or "").strip()
-        combined = "; ".join([x for x in (existing, *heal_errors) if x])
-        data["error"] = combined
+        data["error"] = "; ".join([x for x in (existing, *heal_errors) if x])
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as fh:
@@ -217,6 +250,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="維持する preferred_network_mode1 値 (既定: 11 = LTE only)",
     )
     parser.add_argument(
+        "--expected-serial",
+        default=os.environ.get("SCR01_EXPECTED_SERIAL", ""),
+        help="誤端末への修復防止用に照合する ro.serialno (環境変数: SCR01_EXPECTED_SERIAL)",
+    )
+    parser.add_argument(
         "--dry-run-heal",
         action="store_true",
         help="自己修復コマンドを実行せず検知フラグのみ記録する",
@@ -235,6 +273,7 @@ def main(argv: list[str] | None = None) -> int:
         log_path=Path(args.log).expanduser(),
         ping_target=args.ping_target,
         expected_net_mode=str(args.expected_net_mode),
+        expected_serial=str(args.expected_serial),
         dry_run_heal=bool(args.dry_run_heal),
     )
     print(json.dumps(data, ensure_ascii=False))

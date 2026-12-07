@@ -56,6 +56,12 @@ python3 monitor/scr01_power_monitor.py
 
 #### cron 設定例（30 分ごと）
 
+事前にログディレクトリを作成してから `crontab -e` 等へ登録してください:
+
+```bash
+mkdir -p "$HOME/.hermes/logs"
+```
+
 ```cron
 */30 * * * * SCR01_ADB_TARGET=127.0.0.1:15403 SCR01_POWER_LOG=$HOME/.hermes/logs/scr01_power_log.jsonl /usr/bin/python3 /path/to/scr01-powersave/monitor/scr01_power_monitor.py >> $HOME/.hermes/logs/scr01_power_monitor.err 2>&1
 ```
