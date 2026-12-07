@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""SCR01 遠隔電力・電波・スループット監視および自己修復スクリプト。
+
+ADB（USB または Hermes ADB Tunnel 経由）で SCR01 のバッテリー・CPU・通信統計を収集し、
+JSONL 形式で記録する。4G LTE 固定設定の逸脱や store_mode の意図しない有効化を検知した場合は
+自動的に修復する。
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+from typing import Any
+
+JST = timezone(timedelta(hours=9))
+
+DEVICE_PROBE_SCRIPT = r'''
+echo "LEVEL=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null)"
+echo "STATUS=$(cat /sys/class/power_supply/battery/status 2>/dev/null)"
+echo "CURR_NOW=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)"
+echo "CURR_AVG=$(cat /sys/class/power_supply/battery/current_avg 2>/dev/null)"
+echo "UA_NOW=$(cat /sys/class/power_supply/battery/batt_current_ua_now 2>/dev/null)"
+echo "CHG_TEMP=$(cat /sys/class/power_supply/battery/chg_temp 2>/dev/null)"
+echo "CHG_SRC=$(cat /sys/class/power_supply/battery/batt_charging_source 2>/dev/null)"
+echo "STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null)"
+echo "VOLT=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
+echo "TEMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)"
+echo "CHG_CNT=$(cat /sys/class/power_supply/battery/charge_counter 2>/dev/null)"
+echo "CPU0_CUR=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null)"
+echo "CPU0_MAX=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null)"
+echo "CPU6_CUR=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq 2>/dev/null)"
+echo "CPU6_MAX=$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null)"
+echo "CPU7_ON=$(cat /sys/devices/system/cpu/cpu7/online 2>/dev/null)"
+echo "LOADAVG=$(cat /proc/loadavg 2>/dev/null)"
+echo "RMNET_RX_B=$(cat /sys/class/net/rmnet0/statistics/rx_bytes 2>/dev/null)"
+echo "RMNET_TX_B=$(cat /sys/class/net/rmnet0/statistics/tx_bytes 2>/dev/null)"
+echo "RMNET_RX_DROP=$(cat /sys/class/net/rmnet0/statistics/rx_dropped 2>/dev/null)"
+echo "RMNET_TX_DROP=$(cat /sys/class/net/rmnet0/statistics/tx_dropped 2>/dev/null)"
+echo "SWLAN_RX_B=$(cat /sys/class/net/swlan0/statistics/rx_bytes 2>/dev/null)"
+echo "SWLAN_TX_B=$(cat /sys/class/net/swlan0/statistics/tx_bytes 2>/dev/null)"
+echo "SWLAN_RX_DROP=$(cat /sys/class/net/swlan0/statistics/rx_dropped 2>/dev/null)"
+echo "SWLAN_TX_DROP=$(cat /sys/class/net/swlan0/statistics/tx_dropped 2>/dev/null)"
+echo "SWLAN_TX_ERR=$(cat /sys/class/net/swlan0/statistics/tx_errors 2>/dev/null)"
+echo "NET_MODE=$(settings get global preferred_network_mode1 2>/dev/null)"
+echo "PROTECT=$(settings get system protect_battery 2>/dev/null)"
+echo "AP_CLIENTS=$(dumpsys wifi | grep -m1 'mConnectedClients.size():' | awk -F: '{print $2}' | tr -d ' ')"
+echo "AP_INFO=$(dumpsys wifi | grep -m1 'mCurrentSoftApInfo' | head -c 120)"
+echo "SIG=$(dumpsys telephony.registry | grep -m1 'CellSignalStrengthLte:' | head -c 180)"
+if [ -n "${PING_TARGET:-}" ]; then
+  WAN_PING=$(ping -c 3 -W 2 -i 0.2 "$PING_TARGET" 2>/dev/null | tail -n 2 | tr '\n' ' ')
+  echo "WAN_PING=$WAN_PING"
+fi
+CLI_IP=$(ip -4 neigh show dev swlan0 2>/dev/null | grep -E "REACHABLE|DELAY|STALE" | head -n 1 | awk '{print $1}')
+echo "CLI_IP=$CLI_IP"
+if [ -n "$CLI_IP" ]; then
+  CLI_PING=$(ping -c 3 -W 1 -i 0.2 "$CLI_IP" 2>/dev/null | tail -n 2 | tr '\n' ' ')
+  echo "CLI_PING=$CLI_PING"
+fi
+'''
+
+
+def adb_shell(adb_bin: str, target: str, cmd: str, *, timeout: float = 25.0) -> str:
+    """ADB 経由で端末シェルコマンドを実行し標準出力を返す。"""
+    args = [adb_bin]
+    if target:
+        args.extend(["-s", target])
+    args.extend(["shell", cmd])
+    try:
+        res = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode != 0 and not res.stdout.strip():
+            err = res.stderr.strip() or f"exit_code_{res.returncode}"
+            return f"ERR:{err}"
+        return res.stdout.strip()
+    except Exception as exc:
+        return f"ERR:{exc}"
+
+
+def parse_probe_output(out: str, *, now: datetime | None = None) -> dict[str, Any]:
+    """端末シェル出力の key=value 行を辞書へパースする。"""
+    ts = (now or datetime.now(JST)).isoformat()
+    data: dict[str, Any] = {"at": ts}
+    if not out or out.startswith("ERR:"):
+        data["error"] = out or "empty_output"
+        return data
+    for line in out.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            key = k.strip().lower()
+            if key:
+                data[key] = v.strip()
+    return data
+
+
+def collect_and_heal(
+    *,
+    adb_bin: str,
+    target: str,
+    log_path: Path,
+    ping_target: str = "1.1.1.1",
+    expected_net_mode: str = "11",
+    dry_run_heal: bool = False,
+    shell_runner: Any = adb_shell,
+) -> dict[str, Any]:
+    """計測を実行し、必要時は自己修復を行い、結果を JSONL に追記して返す。"""
+    clean_ping = ping_target.strip()
+    prefix = f"PING_TARGET={shlex.quote(clean_ping)}\n" if clean_ping else "PING_TARGET=''\n"
+    out = shell_runner(adb_bin, target, prefix + DEVICE_PROBE_SCRIPT)
+    data = parse_probe_output(out)
+
+    # 自己修復: 4G LTE 固定の維持と、UVLO を誘発する store_mode / bypass の無効化
+    net_mode = data.get("net_mode")
+    if net_mode and net_mode != expected_net_mode:
+        if not dry_run_heal:
+            shell_runner(
+                adb_bin,
+                target,
+                (
+                    f"settings put global preferred_network_mode1 {expected_net_mode}; "
+                    f"settings put global preferred_network_mode {expected_net_mode},{expected_net_mode}; "
+                    "settings put global sem_mhs_network_auto_high_performance 0"
+                ),
+            )
+        data["healed_net_mode"] = True
+
+    if data.get("store_mode") == "1":
+        if not dry_run_heal:
+            shell_runner(
+                adb_bin,
+                target,
+                'su -c "echo 0 > /sys/class/power_supply/battery/store_mode; '
+                'echo 0 > /sys/class/power_supply/battery/normal_mode_bypass"',
+            )
+        data["healed_store_mode"] = True
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, ensure_ascii=False) + "\n")
+    return data
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 引数パーサーを構築する。"""
+    parser = argparse.ArgumentParser(description="SCR01 遠隔電力・通信監視および自己修復ツール")
+    parser.add_argument(
+        "--target",
+        default=os.environ.get("SCR01_ADB_TARGET", "127.0.0.1:15403"),
+        help="ADB 接続先シリアルまたは host:port (環境変数: SCR01_ADB_TARGET)",
+    )
+    parser.add_argument(
+        "--log",
+        default=os.environ.get("SCR01_POWER_LOG", "./logs/scr01_power_log.jsonl"),
+        help="JSONL ログ出力先 (環境変数: SCR01_POWER_LOG)",
+    )
+    parser.add_argument(
+        "--adb-bin",
+        default=os.environ.get("ADB_BIN", "adb"),
+        help="adb 実行バイナリのパス (環境変数: ADB_BIN)",
+    )
+    parser.add_argument(
+        "--ping-target",
+        default=os.environ.get("SCR01_PING_TARGET", "1.1.1.1"),
+        help="WAN 疎通確認先ホスト (環境変数: SCR01_PING_TARGET, 空文字でスキップ)",
+    )
+    parser.add_argument(
+        "--expected-net-mode",
+        default=os.environ.get("SCR01_EXPECTED_NET_MODE", "11"),
+        help="維持する preferred_network_mode1 値 (既定: 11 = LTE only)",
+    )
+    parser.add_argument(
+        "--dry-run-heal",
+        action="store_true",
+        help="自己修復コマンドを実行せず検知フラグのみ記録する",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """エントリポイント。"""
+    args = build_parser().parse_args(argv)
+    if not str(args.expected_net_mode).isdigit():
+        raise SystemExit("ERROR: --expected-net-mode は数値で指定してください。")
+    data = collect_and_heal(
+        adb_bin=args.adb_bin,
+        target=args.target,
+        log_path=Path(args.log).expanduser(),
+        ping_target=args.ping_target,
+        expected_net_mode=str(args.expected_net_mode),
+        dry_run_heal=bool(args.dry_run_heal),
+    )
+    print(json.dumps(data, ensure_ascii=False))
+    return 0 if "error" not in data else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
