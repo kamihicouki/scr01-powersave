@@ -2,8 +2,8 @@
 """SCR01 遠隔電力・電波・スループット監視および自己修復スクリプト。
 
 ADB（USB または Hermes ADB Tunnel 経由）で SCR01 のバッテリー・CPU・通信統計を収集し、
-JSONL 形式で記録する。4G LTE 固定設定の逸脱や store_mode の意図しない有効化を検知した場合は
-自動的に修復する。
+JSONL 形式で記録する。4G LTE 固定設定の逸脱や store_mode / normal_mode_bypass の
+意図しない有効化を検知した場合は自動的に修復し、成否を検証する。
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ echo "UA_NOW=$(cat /sys/class/power_supply/battery/batt_current_ua_now 2>/dev/nu
 echo "CHG_TEMP=$(cat /sys/class/power_supply/battery/chg_temp 2>/dev/null)"
 echo "CHG_SRC=$(cat /sys/class/power_supply/battery/batt_charging_source 2>/dev/null)"
 echo "STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null)"
+echo "NORMAL_MODE_BYPASS=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)"
 echo "VOLT=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)"
 echo "TEMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)"
 echo "CHG_CNT=$(cat /sys/class/power_supply/battery/charge_counter 2>/dev/null)"
@@ -64,7 +65,7 @@ fi
 
 
 def adb_shell(adb_bin: str, target: str, cmd: str, *, timeout: float = 25.0) -> str:
-    """ADB 経由で端末シェルコマンドを実行し標準出力を返す。"""
+    """ADB 経由で端末シェルコマンドを実行し標準出力を返す。非ゼロ終了時は末尾に ERR マーカーを付与する。"""
     args = [adb_bin]
     if target:
         args.extend(["-s", target])
@@ -77,10 +78,13 @@ def adb_shell(adb_bin: str, target: str, cmd: str, *, timeout: float = 25.0) -> 
             text=True,
             timeout=timeout,
         )
-        if res.returncode != 0 and not res.stdout.strip():
+        stdout = res.stdout.strip()
+        if res.returncode != 0:
             err = res.stderr.strip() or f"exit_code_{res.returncode}"
+            if stdout:
+                return f"{stdout}\nERR:{err}"
             return f"ERR:{err}"
-        return res.stdout.strip()
+        return stdout
     except Exception as exc:
         return f"ERR:{exc}"
 
@@ -89,16 +93,30 @@ def parse_probe_output(out: str, *, now: datetime | None = None) -> dict[str, An
     """端末シェル出力の key=value 行を辞書へパースする。"""
     ts = (now or datetime.now(JST)).isoformat()
     data: dict[str, Any] = {"at": ts}
-    if not out or out.startswith("ERR:"):
-        data["error"] = out or "empty_output"
+    if not out:
+        data["error"] = "empty_output"
         return data
+    errors: list[str] = []
     for line in out.splitlines():
+        if line.startswith("ERR:"):
+            errors.append(line)
+            continue
         if "=" in line:
             k, v = line.split("=", 1)
             key = k.strip().lower()
             if key:
                 data[key] = v.strip()
+    if errors:
+        data["error"] = "; ".join(errors)
     return data
+
+
+def _verify_heal(raw_out: str, check: dict[str, str]) -> bool:
+    """修復後の再読み取り出力がすべて期待値に一致するか確認する。"""
+    if not raw_out or any(line.startswith("ERR:") for line in raw_out.splitlines()):
+        return False
+    parsed = parse_probe_output(raw_out)
+    return all(parsed.get(k) == v for k, v in check.items())
 
 
 def collect_and_heal(
@@ -111,36 +129,58 @@ def collect_and_heal(
     dry_run_heal: bool = False,
     shell_runner: Any = adb_shell,
 ) -> dict[str, Any]:
-    """計測を実行し、必要時は自己修復を行い、結果を JSONL に追記して返す。"""
+    """計測を実行し、必要時は自己修復＋再確認を行い、結果を JSONL に追記して返す。"""
     clean_ping = ping_target.strip()
     prefix = f"PING_TARGET={shlex.quote(clean_ping)}\n" if clean_ping else "PING_TARGET=''\n"
     out = shell_runner(adb_bin, target, prefix + DEVICE_PROBE_SCRIPT)
     data = parse_probe_output(out)
+    heal_errors: list[str] = []
 
-    # 自己修復: 4G LTE 固定の維持と、UVLO を誘発する store_mode / bypass の無効化
+    # 自己修復 1: 4G LTE 固定の維持
     net_mode = data.get("net_mode")
     if net_mode and net_mode != expected_net_mode:
-        if not dry_run_heal:
-            shell_runner(
+        if dry_run_heal:
+            data["would_heal_net_mode"] = True
+        else:
+            heal_out = shell_runner(
                 adb_bin,
                 target,
                 (
-                    f"settings put global preferred_network_mode1 {expected_net_mode}; "
-                    f"settings put global preferred_network_mode {expected_net_mode},{expected_net_mode}; "
-                    "settings put global sem_mhs_network_auto_high_performance 0"
+                    f"settings put global preferred_network_mode1 {expected_net_mode} && "
+                    f"settings put global preferred_network_mode {expected_net_mode},{expected_net_mode} && "
+                    "settings put global sem_mhs_network_auto_high_performance 0 && "
+                    "echo NET_MODE=$(settings get global preferred_network_mode1 2>/dev/null)"
                 ),
             )
-        data["healed_net_mode"] = True
+            if _verify_heal(heal_out, {"net_mode": expected_net_mode}):
+                data["healed_net_mode"] = True
+            else:
+                data["healed_net_mode"] = False
+                heal_errors.append(f"net_mode_heal_failed:{heal_out or 'empty'}")
 
-    if data.get("store_mode") == "1":
-        if not dry_run_heal:
-            shell_runner(
+    # 自己修復 2: UVLO を誘発する store_mode / normal_mode_bypass の両方を監視・解除
+    if data.get("store_mode") == "1" or data.get("normal_mode_bypass") == "1":
+        if dry_run_heal:
+            data["would_heal_store_mode"] = True
+        else:
+            heal_out = shell_runner(
                 adb_bin,
                 target,
-                'su -c "echo 0 > /sys/class/power_supply/battery/store_mode; '
-                'echo 0 > /sys/class/power_supply/battery/normal_mode_bypass"',
+                'su -c "echo 0 > /sys/class/power_supply/battery/store_mode && '
+                'echo 0 > /sys/class/power_supply/battery/normal_mode_bypass && '
+                'echo STORE_MODE=$(cat /sys/class/power_supply/battery/store_mode 2>/dev/null) && '
+                'echo NORMAL_MODE_BYPASS=$(cat /sys/class/power_supply/battery/normal_mode_bypass 2>/dev/null)"',
             )
-        data["healed_store_mode"] = True
+            if _verify_heal(heal_out, {"store_mode": "0", "normal_mode_bypass": "0"}):
+                data["healed_store_mode"] = True
+            else:
+                data["healed_store_mode"] = False
+                heal_errors.append(f"store_mode_heal_failed:{heal_out or 'empty'}")
+
+    if heal_errors:
+        existing = str(data.get("error") or "").strip()
+        combined = "; ".join([x for x in (existing, *heal_errors) if x])
+        data["error"] = combined
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as fh:
